@@ -1,7 +1,14 @@
-﻿# LPStudioInstaller - CLI One-Liner Installer (irm <url> | iex)
-# Tương thích Windows PowerShell 5.1 & PowerShell 7+
+# LPStudioInstaller - CLI Installer
+# Tương thích Windows PowerShell 5.1 & PowerShell 7+. File lưu UTF-8 có BOM (bắt buộc để PowerShell 5.1 đọc đúng tiếng Việt).
+# Gọi từ phần mềm khác: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<đường dẫn>\install.ps1"
+#   Nên chép file ra %TEMP% trước khi gọi: cài xong script tự xoá chính nó.
+#   Mã thoát: 0 = cài xong, 1 = lỗi, 2 = người dùng huỷ, 3 = không được cấp quyền admin (bấm No ở UAC)
+# Chạy từ mạng: iex ((irm <url>).TrimStart([char]0xFEFF))   (không có mã thoát)
 
 function Invoke-LPStudioInstaller {
+    # Đường dẫn file .ps1 để tự xoá khi cài xong (rỗng khi chạy bằng irm | iex)
+    param([string]$SelfPath = $PSCommandPath)
+
     $ErrorActionPreference = 'Stop'
 
     try {
@@ -38,13 +45,25 @@ public static class LPSNativeWin32 {
     if (-not $isAdmin) {
         $elevatedScript = Join-Path $env:TEMP "LPS_Installer_Elevated.ps1"
         $fnBody = (Get-Item Function:\Invoke-LPStudioInstaller).Definition
-        $scriptContent = "function Invoke-LPStudioInstaller {`r`n$fnBody`r`n}`r`nInvoke-LPStudioInstaller"
+        $selfArg = ([string]$SelfPath).Replace("'", "''")
+        $scriptContent = "function Invoke-LPStudioInstaller {`r`n$fnBody`r`n}`r`nexit @(Invoke-LPStudioInstaller -SelfPath '$selfArg')[-1]"
         [System.IO.File]::WriteAllText($elevatedScript, $scriptContent, [System.Text.Encoding]::UTF8)
 
-        Start-Process -FilePath "powershell.exe" `
-            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$elevatedScript`"" `
-            -Verb RunAs | Out-Null
-        return
+        # Chờ bản admin chạy xong rồi trả lại mã thoát của nó, để phần mềm gọi biết kết quả
+        try {
+            $p = New-Object System.Diagnostics.Process
+            $p.StartInfo.FileName = "powershell.exe"
+            $p.StartInfo.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$elevatedScript`""
+            $p.StartInfo.UseShellExecute = $true
+            $p.StartInfo.Verb = "runas"
+            [void]$p.Start()
+            $p.WaitForExit()
+            return $p.ExitCode
+        } catch {
+            # Bấm No ở hộp thoại UAC
+            try { Remove-Item -LiteralPath $elevatedScript -Force -ErrorAction SilentlyContinue } catch {}
+            return 3
+        }
     }
 
     # Dọn file tạm nâng quyền nếu có
@@ -201,11 +220,12 @@ public static class LPSNativeWin32 {
             } catch {}
         }
 
-        function Run-ElevatedExe([string]$exePath, [string]$args) {
+        # Không đặt tên tham số là $args: biến có sẵn của PowerShell, giá trị truyền vào sẽ bị rỗng
+        function Run-ElevatedExe([string]$exePath, [string]$arguments) {
             try {
                 $p = New-Object System.Diagnostics.Process
                 $p.StartInfo.FileName = $exePath
-                $p.StartInfo.Arguments = $args
+                $p.StartInfo.Arguments = $arguments
                 $p.StartInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
                 $p.StartInfo.CreateNoWindow = $true
                 $p.StartInfo.UseShellExecute = $true
@@ -259,15 +279,15 @@ public static class LPSNativeWin32 {
             return "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /S"
         }
 
-        function Run-SilentInstall([string]$exePath, [string]$args) {
+        function Run-SilentInstall([string]$exePath, [string]$arguments) {
             try {
-                if ($args -eq "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /S") {
+                if ($arguments -eq "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /S") {
                     $detected = Detect-DriverSilentArgs $exePath
-                    if (-not [string]::IsNullOrEmpty($detected)) { $args = $detected }
+                    if (-not [string]::IsNullOrEmpty($detected)) { $arguments = $detected }
                 }
                 $p = New-Object System.Diagnostics.Process
                 $p.StartInfo.FileName = $exePath
-                $p.StartInfo.Arguments = $args
+                $p.StartInfo.Arguments = $arguments
                 $p.StartInfo.UseShellExecute = $true
                 $p.StartInfo.Verb = "runas"
                 $p.StartInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal
@@ -288,6 +308,29 @@ public static class LPSNativeWin32 {
                 if ([System.IO.File]::Exists($c)) { return $c }
             }
             return ""
+        }
+
+        # ZipFile.ExtractToDirectory(zip, dir, $true) chỉ có trên .NET Core; PowerShell 5.1 (.NET Framework) phải giải nén từng mục
+        function Expand-ZipOverwrite([string]$zipPath, [string]$destDir) {
+            $root = [System.IO.Path]::GetFullPath($destDir).TrimEnd('\') + '\'
+            [void][System.IO.Directory]::CreateDirectory($root)
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+            try {
+                foreach ($entry in $archive.Entries) {
+                    $path = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($root, $entry.FullName))
+                    if (-not $path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+                        throw "Tệp nén có mục trỏ ra ngoài thư mục đích: $($entry.FullName)"
+                    }
+                    if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\")) {
+                        [void][System.IO.Directory]::CreateDirectory($path)
+                        continue
+                    }
+                    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($path))
+                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path, $true)
+                }
+            } finally {
+                $archive.Dispose()
+            }
         }
 
         function Extract-Package([string]$archivePath, [string]$destDir) {
@@ -334,7 +377,7 @@ public static class LPSNativeWin32 {
 
             # 1. Thử ZipFile chuẩn
             try {
-                [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $destDir, $true)
+                Expand-ZipOverwrite $archivePath $destDir
                 if ([System.IO.Directory]::GetFileSystemEntries($destDir).Length -gt 0) { return }
             } catch {}
 
@@ -1104,7 +1147,7 @@ public static class LPSNativeWin32 {
             if ([System.IO.File]::Exists($zipWPAPI)) {
                 $wpapiDestDir = "C:\Program Files (x86)\Common Files\VST3"
                 if (-not [System.IO.Directory]::Exists($wpapiDestDir)) { [void][System.IO.Directory]::CreateDirectory($wpapiDestDir) }
-                [System.IO.Compression.ZipFile]::ExtractToDirectory($zipWPAPI, $wpapiDestDir, $true)
+                Expand-ZipOverwrite $zipWPAPI $wpapiDestDir
             }
             Step-Increment
 
@@ -1232,19 +1275,19 @@ public static class LPSNativeWin32 {
             }
 
             if ([System.IO.File]::Exists([System.IO.Path]::Combine($currentDir, "ffmpeg.zip"))) {
-                [System.IO.Compression.ZipFile]::ExtractToDirectory([System.IO.Path]::Combine($currentDir, "ffmpeg.zip"), "C:\", $true)
+                Expand-ZipOverwrite ([System.IO.Path]::Combine($currentDir, "ffmpeg.zip")) "C:\"
             }
             if ([System.IO.File]::Exists([System.IO.Path]::Combine($currentDir, "ToolCB.zip"))) {
-                [System.IO.Compression.ZipFile]::ExtractToDirectory([System.IO.Path]::Combine($currentDir, "ToolCB.zip"), "C:\", $true)
+                Expand-ZipOverwrite ([System.IO.Path]::Combine($currentDir, "ToolCB.zip")) "C:\"
             }
 
             $toolCubaseProDest = [System.IO.Path]::Combine($localAppData, "ToolCubasePro")
             if ([System.IO.File]::Exists([System.IO.Path]::Combine($currentDir, "ToolCubasePro.zip"))) {
-                [System.IO.Compression.ZipFile]::ExtractToDirectory([System.IO.Path]::Combine($currentDir, "ToolCubasePro.zip"), $localAppData, $true)
+                Expand-ZipOverwrite ([System.IO.Path]::Combine($currentDir, "ToolCubasePro.zip")) $localAppData
             }
             if ([System.IO.File]::Exists([System.IO.Path]::Combine($currentDir, "ToolCubasev2.zip"))) {
                 if (-not [System.IO.Directory]::Exists($toolCubaseProDest)) { [void][System.IO.Directory]::CreateDirectory($toolCubaseProDest) }
-                [System.IO.Compression.ZipFile]::ExtractToDirectory([System.IO.Path]::Combine($currentDir, "ToolCubasev2.zip"), $toolCubaseProDest, $true)
+                Expand-ZipOverwrite ([System.IO.Path]::Combine($currentDir, "ToolCubasev2.zip")) $toolCubaseProDest
             }
 
             if ([System.IO.File]::Exists([System.IO.Path]::Combine($currentDir, "THPTEAM_ToolPrenium.midiremote"))) {
@@ -1418,6 +1461,27 @@ public static class LPSNativeWin32 {
         try { $ps.Stop(); $ps.Dispose() } catch {}
         try { $runspace.Close(); $runspace.Dispose() } catch {}
     }
+
+    # Cài xong thì tự xoá bộ cài, giống SelfDeleteAndExit của app
+    if ($sync.Success) {
+        $scriptDir = if ($SelfPath) { [System.IO.Path]::GetDirectoryName($SelfPath) } else { $null }
+        $downloadsDir = [System.IO.Path]::Combine([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile), "Downloads")
+        $desktopDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::Desktop)
+        foreach ($dir in @($scriptDir, $downloadsDir, $desktopDir)) {
+            if ([string]::IsNullOrEmpty($dir)) { continue }
+            foreach ($name in @("LPInstaller.rar", "LPInstaller.zip", "LPStudioInstaller.rar")) {
+                try { [System.IO.File]::Delete([System.IO.Path]::Combine($dir, $name)) } catch {}
+            }
+        }
+        if ($SelfPath) {
+            try { [System.IO.File]::Delete($SelfPath) } catch {}
+        }
+        return 0
+    }
+    if ($sync.CancelReq) { return 2 }
+    return 1
 }
 
-Invoke-LPStudioInstaller
+$lpsExitCode = @(Invoke-LPStudioInstaller)[-1]
+# Chỉ exit khi chạy từ file: chạy bằng iex thì exit sẽ đóng luôn cửa sổ PowerShell của người dùng
+if ($PSCommandPath) { exit $lpsExitCode }
