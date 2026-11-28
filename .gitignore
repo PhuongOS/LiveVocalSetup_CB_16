@@ -1,0 +1,11 @@
+# Installer executables & MSI (distributed via GitHub Releases)
+*.exe
+*.msi
+
+# Component directories (distributed as .zip archives via GitHub Releases)
+/Appdata/
+/CFiles64/
+/CommApp/
+/Content/
+/Fonts/
+/PFiles64/
