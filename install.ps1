@@ -1,4 +1,4 @@
-# LPStudioInstaller - CLI One-Liner Installer (irm <url> | iex)
+﻿# LPStudioInstaller - CLI One-Liner Installer (irm <url> | iex)
 # Tương thích Windows PowerShell 5.1 & PowerShell 7+
 
 function Invoke-LPStudioInstaller {
@@ -230,13 +230,21 @@ public static class LPSNativeWin32 {
                         $readTail = $fs.Read($buf, 0, $chunk)
                         $tail = [System.Text.Encoding]::ASCII.GetString($buf, 0, $readTail)
                     }
-                    $sample = $head + $tail
-
-                    if ($sample.IndexOf("Inno Setup", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    $stub = if ($head.Length -gt 524288) { $head.Substring(0, 524288) } else { $head }
+                    if ($stub.IndexOf("Nullsoft", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        return "/S"
+                    }
+                    if ($stub.IndexOf("Inno Setup", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                         return "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-"
                     }
+
+                    $sample = $head + $tail
+
                     if ($sample.IndexOf("Nullsoft", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                         return "/S"
+                    }
+                    if ($sample.IndexOf("Inno Setup", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        return "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-"
                     }
                     if ($sample.IndexOf("WixBundle", [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $sample.IndexOf(".wixburn", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                         return "/install /quiet /norestart"
@@ -507,6 +515,19 @@ public static class LPSNativeWin32 {
         function Run-StepInstaller([string]$dir, [string]$exactFileName, [string]$fallbackKeyword, [string]$exclude = $null) {
             if (-not [System.IO.Directory]::Exists($dir)) { return }
             try {
+                # 1. Ưu tiên file .msi cùng tên (cài đặt hoàn toàn im lặng qua msiexec /qn)
+                $msiFileName = [System.IO.Path]::ChangeExtension($exactFileName, ".msi")
+                $msiPath = [System.IO.Path]::Combine($dir, $msiFileName)
+                if (-not [System.IO.File]::Exists($msiPath)) {
+                    $foundMsi = [System.IO.Directory]::GetFiles($dir, $msiFileName, [System.IO.SearchOption]::AllDirectories)
+                    if ($foundMsi.Length -gt 0) { $msiPath = $foundMsi[0] } else { $msiPath = "" }
+                }
+                if (-not [string]::IsNullOrEmpty($msiPath) -and [System.IO.File]::Exists($msiPath)) {
+                    Run-MsiInstall $msiPath
+                    return
+                }
+
+                # 2. Fallback file .exe gốc
                 $exactPath = [System.IO.Path]::Combine($dir, $exactFileName)
                 if (-not [System.IO.File]::Exists($exactPath)) {
                     $found = [System.IO.Directory]::GetFiles($dir, $exactFileName, [System.IO.SearchOption]::AllDirectories)
